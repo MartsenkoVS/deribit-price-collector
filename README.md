@@ -12,30 +12,71 @@ Python 3.12 · FastAPI · Pydantic · SQLAlchemy 2.0 · asyncpg · PostgreSQL ·
 
 Для запуска потребуются Git, Docker с плагином Compose и доступ к публичному API Deribit. API-ключи биржи не нужны.
 
+### 1. Запуск сервисов
+
 ```bash
 git clone https://github.com/MartsenkoVS/deribit-price-collector.git
 cd deribit-price-collector
 cp .env.example .env
 docker compose up --build -d
+```
+
+Docker Compose собирает образ приложения и запускает все сервисы в фоновом режиме. Контейнер `migrate` автоматически применяет миграции Alembic перед запуском API, Worker и Beat.
+
+Для локального запуска достаточно стандартных настроек из `.env.example`. При необходимости параметры PostgreSQL и базовый URL Deribit можно изменить в файле `.env`.
+
+### 2. Проверка состояния сервисов
+
+```bash
 docker compose ps --all
 ```
 
-PostgreSQL и Redis запускаются автоматически. Контейнер `migrate` применяет миграции Alembic и завершается с кодом 0, после чего запускаются API, Worker и Beat.
+Ожидаемые статусы:
 
-**Swagger UI:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+| Сервис | Статус |
+| --- | --- |
+| `postgres`, `redis` | `Up (healthy)` |
+| `api`, `worker`, `beat` | `Up` |
+| `migrate` | `Exited (0)` |
 
-При доступности Deribit первые цены обычно появляются в течение 1–2 минут.
+Статус `Exited (0)` для `migrate` означает, что миграции успешно применены.
 
-### Настройки и управление
+### 3. Проверка работы приложения
 
-Для локального запуска достаточно значений из `.env.example`. В нём можно изменить параметры PostgreSQL и базовый URL Deribit. PostgreSQL и Redis доступны внутри сети Compose; наружу опубликован только API на порту 8000 локального интерфейса.
+1. Откройте [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health). HTTP 200 означает, что API доступен.
+2. Подождите 1–2 минуты, пока приложение получит первые цены с Deribit.
+3. Откройте [Swagger UI](http://127.0.0.1:8000/docs) — интерактивную документацию для выполнения запросов к API прямо из браузера.
+4. Выберите нужный GET-метод, нажмите **Try it out**, заполните параметры и нажмите **Execute**.
+
+Проверьте все три метода:
+
+| Метод | Параметры | Ожидаемый результат |
+| --- | --- | --- |
+| `/api/v1/prices/latest` | `ticker=btc_usd` | Последняя цена |
+| `/api/v1/prices` | `ticker=btc_usd` | Массив сохранённых цен |
+| `/api/v1/prices/by-date` | `ticker=btc_usd`, `date` — текущая дата по UTC (YYYY-MM-DD) | Массив цен за указанный день |
+
+Ожидается HTTP 200 и данные в ответе. Повторите проверку для `eth_usd`. Через 1–2 минуты снова запросите историю обоих тикеров: появление новых записей с более поздними `timestamp` подтверждает работу периодического сбора и сохранения цен в PostgreSQL.
+
+### 4. Просмотр логов
+
+Если данные не появились или нужно проверить работу сервисов:
 
 ```bash
 docker compose logs -f beat worker api
+```
+
+Команда показывает логи планировщика, сборщика цен и API. При успешном сборе в логах Worker появляются сообщения `Price observation stored` для каждого тикера. Ctrl+C завершает просмотр логов, не останавливая приложение.
+
+### 5. Остановка приложения
+
+```bash
 docker compose down
 ```
 
-Данные хранятся в томе `postgres-data` и сохраняются после `docker compose down`. Команда `docker compose down -v` удаляет том вместе с данными.
+Команда останавливает и удаляет контейнеры, но сохраняет данные в томе `postgres-data`. Для полного сброса данных используйте `docker compose down -v` (все сохранённые цены будут удалены).
+
+API доступен только на локальном интерфейсе, порт 8000. PostgreSQL и Redis доступны внутри сети Compose.
 
 ## REST API
 
@@ -98,9 +139,13 @@ alembic/           # миграции PostgreSQL
 tests/             # модульные и интеграционные тесты
 ```
 
-## Тестирование и CI
+## Тестирование
 
-Для локальных проверок потребуются Python 3.12 и [uv](https://docs.astral.sh/uv/getting-started/installation/).
+GitHub Actions автоматически проверяет код (Ruff), запускает модульные и интеграционные тесты и проверяет конфигурацию Docker Compose при push и pull request в `main`.
+
+### Локальные проверки
+
+Потребуются Python 3.12 и [uv](https://docs.astral.sh/uv/getting-started/installation/).
 
 ```bash
 uv sync --locked
@@ -110,12 +155,13 @@ uv run --locked pytest tests/unit
 docker compose --env-file .env.example config --quiet
 ```
 
-Интеграционные тесты используют отдельную временную базу PostgreSQL, применяют миграции и проверяют запросы API, транзакции и конкурентные вставки. Для запуска нужен выделенный PostgreSQL с ролью, имеющей право `CREATEDB`:
+### Интеграционные тесты
+
+Тесты проверяют работу API с PostgreSQL, миграции, транзакции и конкурентные вставки. Запустите отдельный экземпляр PostgreSQL для тестов:
 
 ```bash
 docker run --rm -d --name deribit-postgres-test \
   -e POSTGRES_PASSWORD=test-local -p 127.0.0.1:55439:5432 postgres:16-bookworm
-
 docker exec deribit-postgres-test pg_isready -h 127.0.0.1 -U postgres -d postgres
 # После готовности PostgreSQL:
 TEST_DATABASE_URL=postgresql+asyncpg://postgres:test-local@127.0.0.1:55439/postgres \
@@ -123,9 +169,7 @@ TEST_DATABASE_URL=postgresql+asyncpg://postgres:test-local@127.0.0.1:55439/postg
 docker stop deribit-postgres-test
 ```
 
-GitHub Actions автоматически запускает проверки Ruff, оба набора тестов и валидацию Compose при push и pull request в `main`.
-
-Для проверки полного цикла с реальным Deribit запустите Compose, откройте Swagger и убедитесь, что история обоих тикеров пополняется в течение нескольких минут. В логах `docker compose logs -f beat worker` должны появляться сообщения `Price observation stored` для каждого тикера. Эта проверка не входит в CI.
+Проверка сбора реальных цен с Deribit выполняется вручную, как описано в разделе «Запуск приложения», и не входит в CI.
 
 ## Design decisions
 
